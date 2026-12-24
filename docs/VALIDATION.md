@@ -11,17 +11,26 @@ GPU timing uses CUDA events and optional Nsight Compute metrics. Calibration and
 
 ## Current status
 
-Milestone 1 is CPU-only. CUDA, CUTLASS, SystemC, vLLM, and NumPy are optional and not required for the CPU build. The exact reproduction command for the current C++ tests is:
+Milestone 2 validates the CPU arithmetic and GEMM. The C++ tests require GoogleTest. The NumPy differential suite sends identical packed inputs to the C++ test executable and the independent NumPy oracle. Three fixed seeds cover 60 shape/operand cases, each run with three tile configurations. Results are compared bit for bit as BF16, including rectangular matrices, partial blocks, and empty dimensions. GoogleTest also checks format boundaries, hand-calculated GEMM outputs, malformed operands, and a BF16 cancellation case that requires FP32 accumulation.
 
 ```sh
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug
-cmake --build build --target fp4_tests -j2
+cmake --build build -j2
 ctest --test-dir build --output-on-failure
 ```
 
-The independent reference can be run after installing `requirements-test.txt` with:
+In a Python environment with the dependencies from `requirements-test.txt`, pass the probe path explicitly so a missing executable fails the differential suite.
 
 ```sh
 python3 -m pip install -r requirements-test.txt
-python3 -m pytest -q tests/python
+FP4SOC_GEMM_PROBE=build/fp4_gemm_probe python3 -m pytest -q tests/python
+```
+
+Clang and GCC builds can enable AddressSanitizer and UndefinedBehaviorSanitizer together.
+
+```sh
+cmake -S . -B build/sanitized -DCMAKE_BUILD_TYPE=Debug -DFP4SOC_SANITIZERS=ON
+cmake --build build/sanitized -j2
+ctest --test-dir build/sanitized --output-on-failure
+FP4SOC_GEMM_PROBE=build/sanitized/fp4_gemm_probe python3 -m pytest -q tests/python
 ```
