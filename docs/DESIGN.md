@@ -6,7 +6,7 @@ fp4-soc will be a functional SystemC/TLM-2.0 simulator for dense mixed-precision
 
 The CPU implementation covers FP4 conversion and packing, tiled NVFP4 GEMM, and a BF16 baseline. The numerical kernel establishes the contract for the future tensor engine.
 
-## Planned decomposition
+## Functional SoC decomposition
 
 ```text
 host driver -> MMIO registers -> TLM interconnect -> DMA -> external memory
@@ -15,7 +15,7 @@ host driver -> MMIO registers -> TLM interconnect -> DMA -> external memory
                                  tensor engine -> completion/interrupt
 ```
 
-The host driver submits descriptors through MMIO. DMA moves packed operands and scales into scratchpad buffers. A tensor engine consumes tiles, performs block-scaled GEMM with FP32 accumulation, and writes BF16 or other selected output. Completion is observable through a bounded command queue and interrupt status. Each component will expose functional interfaces separately from timing parameters.
+The optional SystemC model uses a host driver for MMIO command submission and external memory access, independent DMA load and store threads, a tensor engine, and one or two configurable scratchpad slots. Control accepts descriptor snapshots and publishes bounded, ordered command completions with a level interrupt. The underlying CPU GEMM kernel remains independent of transport and timing. See the [register map](REGISTER_MAP.md) and [timing model](TIMING.md) for the implemented interfaces and timing assumptions, and [validation results](VALIDATION.md#systemc-integration) for the end-to-end SystemC tests.
 
 ## Numerical semantics
 
