@@ -88,3 +88,27 @@ The direct Debug integration run reported the following simulated times for the 
 | DMA/compute overlap | 0 | 541.316 |
 
 These timings come from the configured functional model at 0.5 MAC/ns and the memory rates in `SocConfig`. They demonstrate the pipeline and its counters under a test workload. Hardware calibration is a subsequent milestone.
+
+## Milestone 4 validation
+
+The baseline and DMI-enabled SoCs execute the same integration workload concurrently in one simulation. Both return the expected BF16 output; the test checks equality of completion results, common performance counters, transaction addresses, lengths, operations, response statuses and start/end timestamps. It checks positive DMI hit counts, revocation in flight, read-only fallback, disabling grants, out-of-range accesses, byte enables and streaming-width errors. Separate Python tests exercise the documented physical scale layout, zero padding, portable capture round trip, strict BF16 comparison, unsupported capability detection and CPU/SoC replay.
+
+```sh
+cmake -S . -B build/systemc -DFP4SOC_BUILD_SYSTEMC=ON \
+  -DCMAKE_PREFIX_PATH="$HOME/.local/systemc-3.0.1" -DCMAKE_BUILD_TYPE=Debug
+cmake --build build/systemc -j2
+ctest --test-dir build/systemc --output-on-failure
+FP4SOC_GEMM_PROBE=build/systemc/fp4_gemm_probe \
+FP4SOC_SOC_PROBE=build/systemc/fp4_soc_probe python3 -m pytest -q tests/python
+```
+
+Local results on macOS arm64, AppleClang 21, and SystemC 3.0.1. The preinstalled Python 3.11.2/PyTest 8.4.1/NumPy 1.24.3 environment ran the Python suite.
+
+| Configuration | CTest | PyTest |
+| --- | ---: | ---: |
+| CPU only (Debug) | 17/17 | 11/11 |
+| SystemC Debug | 18/18 | 11/11 |
+| SystemC Release | 18/18 | 11/11 |
+| SystemC Debug with ASan + UBSan | 18/18 | 11/11 |
+
+The direct offline CLI round trip for a synthetic 3×5×17 case matched all 15 BF16 outputs bit for bit using the DMI-enabled SoC probe (zero maximum absolute error). The native adapter exited with status 2 and reported missing vLLM 0.13.0. No SM100/SM120 hardware, CUDA toolkit or Nsight Compute were available locally. No GPU timings or real checkpoint captures were collected. See [GPU_VALIDATION.md](GPU_VALIDATION.md) for pinned dependencies, native test commands, capture, tolerances and replay. Native hardware validation remains open.

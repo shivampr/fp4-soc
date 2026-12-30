@@ -85,6 +85,16 @@ SocConfig checked_config(SocConfig config) {
   return config;
 }
 
+bool covers(const tlm_dmi& grant, const tlm_generic_payload& tx) {
+  const auto address = tx.get_address();
+  return grant.get_dmi_ptr() && tx.get_data_length() &&
+         address >= grant.get_start_address() &&
+         address <= grant.get_end_address() &&
+         tx.get_data_length() - 1 <= grant.get_end_address() - address &&
+         ((tx.is_read() && grant.is_read_allowed()) ||
+          (tx.is_write() && grant.is_write_allowed()));
+}
+
 }  // namespace
 
 void SocCounters::account_overlap() {
@@ -108,34 +118,88 @@ void SocCounters::compute_activity(bool begin) {
 }
 
 Memory::Memory(sc_module_name name, std::uint64_t base, std::size_t capacity,
-               double bytes_per_ns, double latency_ns)
+               double bytes_per_ns, double latency_ns, bool enable_dmi)
     : sc_module(name),
       base_(base),
       bytes_(capacity),
       bandwidth_(bytes_per_ns),
       latency_(latency_ns),
-      port_("port") {
+      port_("port"),
+      dmi_access_(enable_dmi ? DmiAccess::ReadWrite : DmiAccess::Disabled) {
   target.register_b_transport(this, &Memory::transport);
+  target.register_get_direct_mem_ptr(this, &Memory::get_direct);
 }
 
 void Memory::transport(tlm_generic_payload& tx, sc_time& delay) {
+  access(tx, delay, nullptr);
+}
+
+bool Memory::can_grant(const tlm_generic_payload& tx) const {
+  return dmi_access_ != DmiAccess::Disabled &&
+         (tx.is_read() ||
+          (tx.is_write() && dmi_access_ == DmiAccess::ReadWrite));
+}
+
+bool Memory::get_direct(tlm_generic_payload& tx, tlm_dmi& dmi) {
+  if (!contains_range(base_, bytes_.size(), tx.get_address(), 1) ||
+      !can_grant(tx))
+    return false;
+  dmi.set_start_address(base_);
+  dmi.set_end_address(base_ + bytes_.size() - 1);
+  dmi.set_dmi_ptr(bytes_.data());
+  if (dmi_access_ == DmiAccess::ReadWrite)
+    dmi.allow_read_write();
+  else
+    dmi.allow_read();
+  // Per-byte annotation. The shared memory service models the fixed latency
+  // and rounds the complete transfer once, just like b_transport.
+  dmi.set_read_latency(sc_time(1 / bandwidth_, SC_NS));
+  dmi.set_write_latency(sc_time(1 / bandwidth_, SC_NS));
+  return true;
+}
+
+void Memory::invalidate_dmi() {
+  ++dmi_generation_;
+  target->invalidate_direct_mem_ptr(base_, base_ + bytes_.size() - 1);
+}
+
+void Memory::set_dmi_access(DmiAccess access) {
+  if (dmi_access_ == access) return;
+  dmi_access_ = access;
+  invalidate_dmi();
+}
+
+bool Memory::access(tlm_generic_payload& tx, sc_time& delay,
+                    const tlm_dmi* grant) {
   consume(delay);
-  if (!valid_payload(tx)) return;
+  if (!valid_payload(tx)) return false;
   if (!contains_range(base_, bytes_.size(), tx.get_address(),
                       tx.get_data_length())) {
     tx.set_response_status(TLM_ADDRESS_ERROR_RESPONSE);
-    return;
+    return false;
   }
+  const auto generation = dmi_generation_;
   port_.lock();
   wait(sc_time(latency_ + tx.get_data_length() / bandwidth_, SC_NS));
-  auto* memory = bytes_.data() + (tx.get_address() - base_);
+  // A grant can be revoked while this process waits for the port or service.
+  // Recheck before dereferencing the cached pointer. The accepted transaction
+  // still finishes via the ordinary memory path if revoked in flight.
+  const bool direct = grant && generation == dmi_generation_ && can_grant(tx) &&
+                      covers(*grant, tx) &&
+                      grant->get_dmi_ptr() == bytes_.data() &&
+                      grant->get_start_address() == base_;
+  auto* memory = direct ? grant->get_dmi_ptr() +
+                              (tx.get_address() - grant->get_start_address())
+                        : bytes_.data() + (tx.get_address() - base_);
   if (tx.is_read()) {
     std::memcpy(tx.get_data_ptr(), memory, tx.get_data_length());
   } else {
     std::memcpy(memory, tx.get_data_ptr(), tx.get_data_length());
   }
   tx.set_response_status(TLM_OK_RESPONSE);
+  tx.set_dmi_allowed(can_grant(tx));
   port_.unlock();
+  return direct;
 }
 
 Control::Control(sc_module_name name, const SocConfig& config,
@@ -229,9 +293,62 @@ void Control::transport(tlm_generic_payload& tx, sc_time& delay) {
 }
 
 Interconnect::Interconnect(sc_module_name name, const SocConfig& config,
-                           SocCounters& counters)
-    : sc_module(name), config_(config), counters_(counters) {
+                           SocCounters& counters, Memory& external_memory,
+                           Memory& scratch_memory)
+    : sc_module(name),
+      config_(config),
+      counters_(counters),
+      external_memory_(external_memory),
+      scratch_memory_(scratch_memory) {
   target.register_b_transport(this, &Interconnect::transport);
+  external.register_invalidate_direct_mem_ptr(
+      this, &Interconnect::invalidate_external);
+  scratch.register_invalidate_direct_mem_ptr(this,
+                                             &Interconnect::invalidate_scratch);
+}
+
+void Interconnect::invalidate(std::optional<tlm_dmi>& cache,
+                              sc_dt::uint64 start, sc_dt::uint64 end) {
+  if (cache && start <= cache->get_end_address() &&
+      end >= cache->get_start_address()) {
+    cache.reset();
+    ++counters_.dmi_invalidations;
+  }
+}
+
+void Interconnect::invalidate_external(sc_dt::uint64 start, sc_dt::uint64 end) {
+  invalidate(external_cache_, start, end);
+}
+
+void Interconnect::invalidate_scratch(sc_dt::uint64 start, sc_dt::uint64 end) {
+  invalidate(scratch_cache_, start, end);
+}
+
+bool Interconnect::memory_transport(
+    tlm_generic_payload& tx, sc_time& delay, Memory& memory,
+    tlm_utils::simple_initiator_socket<Interconnect>& socket,
+    std::optional<tlm_dmi>& cache) {
+  bool hit = false;
+  if (config_.enable_dmi && cache && covers(*cache, tx)) {
+    // Copy the descriptor because invalidation may clear the cache during wait.
+    const auto grant = *cache;
+    hit = memory.access(tx, delay, &grant);
+  } else {
+    socket->b_transport(tx, delay);
+  }
+  if (hit) {
+    ++counters_.dmi_hits;
+  } else if (config_.enable_dmi && tx.is_response_ok() && tx.is_dmi_allowed()) {
+    tlm_dmi grant;
+    if (socket->get_direct_mem_ptr(tx, grant) && covers(grant, tx)) {
+      cache = grant;
+      ++counters_.dmi_grants;
+    }
+  }
+  // The cache belongs to the interconnect; upstream initiators must use the
+  // normal bus API so all access checks, port contention and counters apply.
+  tx.set_dmi_allowed(false);
+  return hit;
 }
 
 void Interconnect::transport(int id, tlm_generic_payload& tx, sc_time& delay) {
@@ -240,16 +357,18 @@ void Interconnect::transport(int id, tlm_generic_payload& tx, sc_time& delay) {
   const auto address = tx.get_address();
   const auto length = tx.get_data_length();
   ++counters_.transactions;
+  bool hit = false;
   if (address < kExternalBase) {
     control->b_transport(tx, delay);
   } else if (address < kScratchBase) {
-    external->b_transport(tx, delay);
+    hit = memory_transport(tx, delay, external_memory_, external,
+                           external_cache_);
     if (tx.is_response_ok()) {
       (tx.is_read() ? counters_.external_read_bytes
                     : counters_.external_write_bytes) += length;
     }
   } else if (address < kScratchBase + kAddressWindow) {
-    scratch->b_transport(tx, delay);
+    hit = memory_transport(tx, delay, scratch_memory_, scratch, scratch_cache_);
     if (tx.is_response_ok()) {
       (tx.is_read() ? counters_.scratch_read_bytes
                     : counters_.scratch_write_bytes) += length;
@@ -262,7 +381,7 @@ void Interconnect::transport(int id, tlm_generic_payload& tx, sc_time& delay) {
   if (!tx.is_response_ok()) ++counters_.rejected_transactions;
   if (config_.trace_transactions) {
     trace.push_back({id, address, length, tx.get_command(),
-                     tx.get_response_status(), start, sc_time_stamp()});
+                     tx.get_response_status(), start, sc_time_stamp(), hit});
   }
 }
 
@@ -466,11 +585,13 @@ Soc::Soc(sc_module_name name, SocConfig settings)
       config(checked_config(settings)),
       host("host"),
       control("control", config, counters),
-      bus("bus", config, counters),
       external("external", kExternalBase, config.external_bytes,
-               config.external_bytes_per_ns, config.external_latency_ns),
+               config.external_bytes_per_ns, config.external_latency_ns,
+               config.enable_dmi),
       scratch("scratch", kScratchBase, config.scratch_bytes,
-              config.scratch_bytes_per_ns, config.scratch_latency_ns),
+              config.scratch_bytes_per_ns, config.scratch_latency_ns,
+              config.enable_dmi),
+      bus("bus", config, counters, external, scratch),
       dma("dma", config, control, counters),
       tensor("tensor", config, counters),
       ready_("ready", config.double_buffer ? 2 : 1),

@@ -10,7 +10,7 @@ namespace {
 using namespace fp4soc;
 using namespace sc_core;
 
-SocConfig config(bool overlap) {
+SocConfig config(bool overlap, bool dmi = false) {
   SocConfig c;
   c.external_bytes = 4096;
   c.scratch_bytes = 512;
@@ -20,6 +20,7 @@ SocConfig config(bool overlap) {
   c.macs_per_ns = 0.5;
   c.double_buffer = overlap;
   c.trace_transactions = true;
+  c.enable_dmi = dmi;
   return c;
 }
 
@@ -31,8 +32,8 @@ class Workload : public sc_module {
   sc_time first_overlap = SC_ZERO_TIME;
   sc_time first_compute = SC_ZERO_TIME;
   sc_time first_dma = SC_ZERO_TIME;
-  Workload(sc_module_name name, bool overlap, bool extended)
-      : sc_module(name), soc("soc", config(overlap)), extended_(extended) {
+  Workload(sc_module_name name, bool overlap, bool extended, bool dmi = false)
+      : sc_module(name), soc("soc", config(overlap, dmi)), extended_(extended) {
     SC_THREAD(run);
   }
 
@@ -157,12 +158,126 @@ class Workload : public sc_module {
   }
 };
 
+class DmiChecks : public sc_module {
+ public:
+  Soc soc;
+  bool done = false;
+  DmiChecks(sc_module_name name)
+      : sc_module(name), soc("soc", config(true, true)) {
+    SC_THREAD(run);
+    SC_THREAD(revoke_in_flight);
+  }
+
+ private:
+  sc_event revoke_;
+
+  void revoke_in_flight() {
+    wait(revoke_);
+    wait(sc_time(5, SC_NS));
+    soc.external.invalidate_dmi();
+  }
+
+  void run() {
+    const auto address = kExternalBase + 128;
+    std::vector<std::uint8_t> data(4);
+    EXPECT_TRUE(soc.host.write(address, {1, 2, 3, 4}));
+    EXPECT_TRUE(soc.host.read(address, data));
+    EXPECT_EQ(data, (std::vector<std::uint8_t>{1, 2, 3, 4}));
+    EXPECT_TRUE(soc.bus.trace.back().used_dmi);
+    revoke_.notify(SC_ZERO_TIME);
+    EXPECT_TRUE(soc.host.write(address, {4, 3, 2, 1}));
+    EXPECT_FALSE(soc.bus.trace.back().used_dmi);
+    EXPECT_EQ(soc.counters.dmi_invalidations, 1u);
+    EXPECT_TRUE(soc.host.read(address, data));
+    EXPECT_TRUE(soc.bus.trace.back().used_dmi);
+    EXPECT_EQ(data, (std::vector<std::uint8_t>{4, 3, 2, 1}));
+    soc.external.set_dmi_access(DmiAccess::ReadOnly);
+    EXPECT_TRUE(soc.host.read(address, data));
+    EXPECT_FALSE(soc.bus.trace.back().used_dmi);
+    EXPECT_TRUE(soc.host.write(address, {9, 8, 7, 6}));
+    EXPECT_FALSE(soc.bus.trace.back().used_dmi);
+    EXPECT_TRUE(soc.host.read(address, data));
+    EXPECT_TRUE(soc.bus.trace.back().used_dmi);
+    EXPECT_EQ(data, (std::vector<std::uint8_t>{9, 8, 7, 6}));
+    EXPECT_FALSE(
+        soc.host.read(kExternalBase + soc.config.external_bytes - 2, data));
+    EXPECT_FALSE(soc.bus.trace.back().used_dmi);
+    // A malformed transaction inside a cached region must still fail.
+    tlm::tlm_generic_payload tx;
+    tx.set_command(tlm::TLM_READ_COMMAND);
+    tx.set_address(address);
+    tx.set_data_ptr(data.data());
+    tx.set_data_length(4);
+    tx.set_streaming_width(2);
+    sc_time delay = SC_ZERO_TIME;
+    soc.host.initiator->b_transport(tx, delay);
+    EXPECT_EQ(tx.get_response_status(), tlm::TLM_BURST_ERROR_RESPONSE);
+    EXPECT_FALSE(soc.bus.trace.back().used_dmi);
+    unsigned char byte_enable = 0xff;
+    tx.set_streaming_width(4);
+    tx.set_byte_enable_ptr(&byte_enable);
+    tx.set_byte_enable_length(1);
+    soc.host.initiator->b_transport(tx, delay);
+    EXPECT_EQ(tx.get_response_status(), tlm::TLM_BYTE_ENABLE_ERROR_RESPONSE);
+    EXPECT_FALSE(soc.bus.trace.back().used_dmi);
+    soc.external.set_dmi_access(DmiAccess::Disabled);
+    EXPECT_TRUE(soc.host.read(address, data));
+    EXPECT_FALSE(soc.bus.trace.back().used_dmi);
+    EXPECT_EQ(soc.counters.dmi_invalidations, 3u);
+    EXPECT_EQ(soc.counters.dmi_hits, 3u);
+    done = true;
+  }
+};
+
+void compare(const Workload& baseline, const Workload& dmi) {
+  const auto& a = baseline.soc.counters;
+  const auto& b = dmi.soc.counters;
+  EXPECT_EQ(baseline.elapsed, dmi.elapsed);
+  EXPECT_EQ(a.external_read_bytes, b.external_read_bytes);
+  EXPECT_EQ(a.external_write_bytes, b.external_write_bytes);
+  EXPECT_EQ(a.scratch_read_bytes, b.scratch_read_bytes);
+  EXPECT_EQ(a.scratch_write_bytes, b.scratch_write_bytes);
+  EXPECT_EQ(a.transactions, b.transactions);
+  EXPECT_EQ(a.rejected_transactions, b.rejected_transactions);
+  EXPECT_EQ(a.macs, b.macs);
+  EXPECT_EQ(a.tiles, b.tiles);
+  EXPECT_EQ(a.completed_commands, b.completed_commands);
+  EXPECT_EQ(a.failed_commands, b.failed_commands);
+  EXPECT_EQ(a.rejected_submissions, b.rejected_submissions);
+  EXPECT_EQ(a.compute_time, b.compute_time);
+  EXPECT_EQ(a.dma_time, b.dma_time);
+  EXPECT_EQ(a.overlap_time, b.overlap_time);
+  EXPECT_EQ(a.command_queue_wait, b.command_queue_wait);
+  EXPECT_EQ(a.slot_wait, b.slot_wait);
+  EXPECT_EQ(a.completion_wait, b.completion_wait);
+  EXPECT_EQ(a.dmi_hits, 0u);
+  EXPECT_GT(b.dmi_hits, 0u);
+  EXPECT_EQ(b.dmi_grants, 2u);
+  const auto& x = baseline.soc.bus.trace;
+  const auto& y = dmi.soc.bus.trace;
+  ASSERT_EQ(x.size(), y.size());
+  for (std::size_t i = 0; i < x.size(); ++i) {
+    EXPECT_EQ(x[i].initiator, y[i].initiator);
+    EXPECT_EQ(x[i].address, y[i].address);
+    EXPECT_EQ(x[i].length, y[i].length);
+    EXPECT_EQ(x[i].command, y[i].command);
+    EXPECT_EQ(x[i].response, y[i].response);
+    EXPECT_EQ(x[i].start, y[i].start);
+    EXPECT_EQ(x[i].end, y[i].end);
+  }
+}
+
 TEST(SocIntegration, TiledDmaInterruptsAndBackpressure) {
   Workload sequential("sequential", false, false);
   Workload overlapped("overlapped", true, true);
+  Workload direct("direct", true, true, true);
+  DmiChecks checks("dmi_checks");
   sc_start(sc_time(100, SC_US));
   EXPECT_TRUE(sequential.done);
   EXPECT_TRUE(overlapped.done);
+  EXPECT_TRUE(direct.done);
+  EXPECT_TRUE(checks.done);
+  compare(overlapped, direct);
   EXPECT_LT(overlapped.elapsed, sequential.elapsed);
   EXPECT_EQ(sequential.first_overlap, SC_ZERO_TIME);
   EXPECT_GT(overlapped.first_overlap, SC_ZERO_TIME);

@@ -7,6 +7,7 @@
 #include <array>
 #include <deque>
 #include <memory>
+#include <optional>
 #include <systemc>
 #include <tlm>
 #include <vector>
@@ -35,6 +36,7 @@ struct SocCounters {
   std::uint64_t transactions = 0, rejected_transactions = 0;
   std::uint64_t tiles = 0, macs = 0, rejected_submissions = 0;
   std::uint64_t completed_commands = 0, failed_commands = 0;
+  std::uint64_t dmi_hits = 0, dmi_grants = 0, dmi_invalidations = 0;
   sc_core::sc_time compute_time = sc_core::SC_ZERO_TIME;
   sc_core::sc_time dma_time = sc_core::SC_ZERO_TIME;
   sc_core::sc_time overlap_time = sc_core::SC_ZERO_TIME;
@@ -59,20 +61,35 @@ struct TransactionRecord {
   tlm::tlm_command command;
   tlm::tlm_response_status response;
   sc_core::sc_time start, end;
+  bool used_dmi = false;
 };
+
+enum class DmiAccess { Disabled, ReadOnly, ReadWrite };
 
 class Memory : public sc_core::sc_module {
  public:
   tlm_utils::simple_target_socket<Memory> target{"target"};
   Memory(sc_core::sc_module_name name, std::uint64_t base, std::size_t capacity,
-         double bytes_per_ns, double latency_ns);
+         double bytes_per_ns, double latency_ns, bool enable_dmi = false);
+
+  // Invoke from a simulation thread. Changing grant permissions revokes
+  // cached pointers; ordinary TLM reads/writes retain their permissions.
+  void set_dmi_access(DmiAccess access);
+  void invalidate_dmi();
 
  private:
+  friend class Interconnect;
   void transport(tlm::tlm_generic_payload& tx, sc_core::sc_time& delay);
+  bool get_direct(tlm::tlm_generic_payload& tx, tlm::tlm_dmi& dmi);
+  bool access(tlm::tlm_generic_payload& tx, sc_core::sc_time& delay,
+              const tlm::tlm_dmi* grant);
+  bool can_grant(const tlm::tlm_generic_payload& tx) const;
   std::uint64_t base_;
   std::vector<unsigned char> bytes_;
   double bandwidth_, latency_;
   sc_core::sc_mutex port_;
+  DmiAccess dmi_access_;
+  std::uint64_t dmi_generation_ = 0;
 };
 
 class Control : public sc_core::sc_module {
@@ -108,12 +125,24 @@ class Interconnect : public sc_core::sc_module {
   tlm_utils::simple_initiator_socket<Interconnect> control{"control"};
   std::vector<TransactionRecord> trace;
   Interconnect(sc_core::sc_module_name name, const SocConfig& config,
-               SocCounters& counters);
+               SocCounters& counters, Memory& external_memory,
+               Memory& scratch_memory);
 
  private:
   void transport(int id, tlm::tlm_generic_payload& tx, sc_core::sc_time& delay);
   SocConfig config_;
   SocCounters& counters_;
+  bool memory_transport(
+      tlm::tlm_generic_payload& tx, sc_core::sc_time& delay, Memory& memory,
+      tlm_utils::simple_initiator_socket<Interconnect>& socket,
+      std::optional<tlm::tlm_dmi>& cache);
+  void invalidate_external(sc_dt::uint64 start, sc_dt::uint64 end);
+  void invalidate_scratch(sc_dt::uint64 start, sc_dt::uint64 end);
+  void invalidate(std::optional<tlm::tlm_dmi>& cache, sc_dt::uint64 start,
+                  sc_dt::uint64 end);
+  Memory& external_memory_;
+  Memory& scratch_memory_;
+  std::optional<tlm::tlm_dmi> external_cache_, scratch_cache_;
 };
 
 struct CommandState {
@@ -184,8 +213,8 @@ class Soc : public sc_core::sc_module {
   sc_core::sc_signal<bool> irq{"irq"};
   HostDriver host;
   Control control;
-  Interconnect bus;
   Memory external, scratch;
+  Interconnect bus;
   Dma dma;
   TensorEngine tensor;
   Soc(sc_core::sc_module_name name, SocConfig config = {});

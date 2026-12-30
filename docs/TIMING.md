@@ -30,6 +30,14 @@ Counters report successful read/write bytes by memory target, total and rejected
 
 With `trace_transactions=true`, the interconnect records initiator binding ID (host 0, DMA 1, tensor 2), physical address, byte count, read/write command, response, and start/end simulation timestamps. Records are appended when transactions finish; elapsed intervals include target queueing. The in-memory trace grows with transaction count. File exporters and calibration are later milestones.
 
-The model uses DMI-disabled payloads. Direct memory access optimization, timing calibration, native GPU measurements and streaming-K DMA are outside this milestone.
+## Guarded direct memory access
+
+`SocConfig::enable_dmi` defaults to false. When enabled, the interconnect obtains a standard TLM DMI descriptor from each memory target after a successful eligible transport. It caches the full physical region and checks address range and access permission before each reuse. MMIO always uses normal transport. Upstream initiators receive no raw pointer grants.
+
+On a cache hit the interconnect uses the target's guarded direct-memory service. This skips the forward socket call while retaining payload validation, the same memory-port mutex, fixed latency, byte-dependent delay, and copy-at-completion semantics. The DMI descriptor advertises per-byte latency; the service calculates the full delay with the original bandwidth formula to avoid accumulated time-resolution rounding errors. Each accepted access still updates the interconnect's transaction and byte counters. The trace includes a `used_dmi` flag.
+
+Memory backing allocations are stable throughout simulation. `Memory::invalidate_dmi()` emits the TLM backward invalidation callback, which clears any intersecting cached region. `set_dmi_access()` supports disabled, read-only and read/write grants and invalidates on change. Grant permissions control eligibility for the fast path; ordinary TLM permissions remain unchanged. A copied descriptor and generation check protect a transfer whose grant is revoked while waiting for port arbitration or service. The accepted transaction completes through the ordinary backing store in that case.
+
+Counters track successful DMI hits, grants obtained and cached grants invalidated. The integration test compares all common counters and transaction trace fields between DMI and ordinary TLM, including start/end simulation times. It also checks permission changes, invalidation during a transfer, bounds, malformed payloads and fallback. The design deliberately preserves timed contention, so a wall-clock speedup requires measurement. Streaming-K DMA and timing calibration remain future work.
 
 The transport interface follows the public [Accellera TLM-2.0 Language Reference Manual](https://www.accellera.org/images/downloads/standards/systemc/TLM_2_0_LRM.pdf). The pinned dependency is the [SystemC 3.0.1 reference implementation](https://github.com/accellera-official/systemc/tree/3.0.1).

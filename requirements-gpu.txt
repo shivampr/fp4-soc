@@ -1,0 +1,4 @@
+# Optional Linux CUDA environment. The vLLM 0.13.0 source pins CUTLASS v4.2.1.
+vllm==0.13.0
+torch==2.9.0
+numpy==2.2.3

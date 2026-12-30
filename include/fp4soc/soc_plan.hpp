@@ -25,6 +25,7 @@ struct SocConfig {
   double macs_per_ns = 64;
   bool double_buffer = true;
   bool trace_transactions = false;
+  bool enable_dmi = false;
 };
 
 struct GemmCommand {

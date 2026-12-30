@@ -47,7 +47,7 @@ Each operand carries a positive finite FP32 multiplier for dequantization. An ad
 
 The future simulator will have configurable memory capacity, bandwidth, latency, tile dimensions, compute throughput, queue depth, and scratchpad capacity. Timing will be analytical/event-driven assumptions around functionally correct operations, not claims about a particular GPU. Traces will use a documented event schema and export JSON/CSV and Perfetto-compatible records. Performance counters will distinguish modeled transfer time, queue wait, compute time, and overlap.
 
-DMI will be introduced only after baseline TLM access checks and timing accounting pass equivalence tests. Every DMI region will retain bounds, permissions, invalidation, and timing updates.
+The opt-in DMI path uses target-granted cached regions and preserves address checks, access permissions, invalidation, memory arbitration and timing accounting. See [the guarded DMI design](TIMING.md#guarded-direct-memory-access).
 
 ## Public references
 
